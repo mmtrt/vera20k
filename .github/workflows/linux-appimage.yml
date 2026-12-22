@@ -1,0 +1,277 @@
+# Selectable Linux AppImage build (dev / CI convenience).
+#
+# Does not replace the full Release workflow (signing, promotion, Windows/macOS).
+# Use this when you only need Linux packages, want to skip retail PGO, or
+# want to toggle tests without running the multi-hour Release path.
+#
+# Actions → Linux AppImage → Run workflow → pick options.
+name: Linux AppImage
+
+run-name: >-
+  Linux AppImage (${{ inputs.arch }}/${{ inputs.profile }}${{ inputs.use_pgo && ', PGO' || '' }}${{ inputs.run_tests && ', tests' || '' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'CPU architecture to package'
+        type: choice
+        options:
+          - x64
+          - arm64
+          - both
+        default: x64
+      profile:
+        description: 'Cargo profile (shipping = release quality; fast = quicker CI)'
+        type: choice
+        options:
+          - shipping
+          - fast
+        default: shipping
+      use_pgo:
+        description: 'Run PGO training before packaging (needs RETAIL_GAME_DATA_URL secret)'
+        type: boolean
+        default: false
+      run_tests:
+        description: 'Smoke-test the AppImage after packaging'
+        type: boolean
+        default: true
+      package_layout:
+        description: 'How game data is laid out inside the AppImage'
+        type: choice
+        options:
+          - anylinux   # sharun + uruntime (works on any Linux / musl)
+          - classic    # minimal AppImage (host glibc/ALSA/Vulkan)
+        default: anylinux
+      upload_name_prefix:
+        description: 'Optional artifact name prefix (empty = vera20k)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      stamp: ${{ steps.meta.outputs.stamp }}
+      sha: ${{ steps.meta.outputs.sha }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Metadata and matrix
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          stamp="$(date -u +%Y%m%d-%H%M%S)"
+          sha="$(git rev-parse --short=7 HEAD)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          # Build the strategy matrix JSON from the arch choice.
+          case "${{ inputs.arch }}" in
+            x64)
+              matrix='[{"os":"ubuntu-24.04","target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","program":"vera20k"}]'
+              ;;
+            arm64)
+              matrix='[{"os":"ubuntu-24.04-arm","target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","program":"vera20k"}]'
+              ;;
+            both)
+              matrix='[{"os":"ubuntu-24.04","target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","program":"vera20k"},{"os":"ubuntu-24.04-arm","target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","program":"vera20k"}]'
+              ;;
+            *)
+              echo "unknown arch: ${{ inputs.arch }}" >&2
+              exit 1
+              ;;
+          esac
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Linux AppImage plan"
+            echo
+            echo "| field | value |"
+            echo "|---|---|"
+            echo "| version | \`$version\` |"
+            echo "| stamp | \`$stamp\` |"
+            echo "| sha | \`$sha\` |"
+            echo "| arch | \`${{ inputs.arch }}\` |"
+            echo "| profile | \`${{ inputs.profile }}\` |"
+            echo "| PGO | \`${{ inputs.use_pgo }}\` |"
+            echo "| tests | \`${{ inputs.run_tests }}\` |"
+            echo "| layout | \`${{ inputs.package_layout }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: appimage (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+      env:
+        AGENT_TOOLSDIRECTORY: /opt/container-toolcache
+    timeout-minutes: ${{ inputs.use_pgo && 240 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Container packages
+        # ubuntu:22.04 container defaults to dash; pipefail needs bash.
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            git ca-certificates curl build-essential \
+            libasound2-dev pkg-config file desktop-file-utils \
+            patchelf binutils python3 imagemagick
+          if [ "${{ matrix.target }}" = linux-arm64 ]; then
+            apt-get -o Acquire::Retries=3 install -y --no-install-recommends lld
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Third-party notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if command -v cargo-about >/dev/null 2>&1 || cargo about --version >/dev/null 2>&1; then
+            cargo about generate --locked --fail -c .github/release/about.toml \
+              -o dist/THIRD_PARTY_LICENSES.html .github/release/about.hbs || \
+              echo '<html><body>THIRD_PARTY_LICENSES (generate offline if cargo-about missing)</body></html>' \
+                > dist/THIRD_PARTY_LICENSES.html
+          else
+            echo '<html><body>THIRD_PARTY_LICENSES (cargo-about not installed in this job)</body></html>' \
+              > dist/THIRD_PARTY_LICENSES.html
+          fi
+
+      - name: Fetch retail data (PGO only)
+        if: inputs.use_pgo
+        env:
+          RETAIL_GAME_DATA_URL: ${{ secrets.RETAIL_GAME_DATA_URL }}
+        run: python3 -m tools.ci_retail_data
+
+      - name: Build binary
+        if: ${{ !inputs.use_pgo }}
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pgo-optimized
+          cargo build --locked --profile "$PROFILE" -p vera20k --no-default-features --bin vera20k \
+            --target "$RUST_TARGET"
+          # Normalize path: target/<triple>/<profile>/vera20k or target/<profile>/vera20k
+          src="target/${RUST_TARGET}/${PROFILE}/vera20k"
+          if [ ! -f "$src" ]; then
+            src="target/${PROFILE}/vera20k"
+          fi
+          cp "$src" dist/pgo-optimized/vera20k
+          chmod +x dist/pgo-optimized/vera20k
+
+      - name: PGO train and rebuild
+        if: inputs.use_pgo
+        run: python3 .github/release/pgo.py ${{ matrix.rust_target }}
+
+      - name: Package folder
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          STAMP: ${{ needs.prepare.outputs.stamp }}
+          SHA7: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          name="vera20k-${VERSION}-${{ matrix.target }}-${STAMP}-${SHA7}"
+          mkdir -p "dist/$name/Maps" "dist/$name/Terrain"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          cp dist/pgo-optimized/vera20k VERA.INI.example LICENSE-GPL \
+            dist/THIRD_PARTY_LICENSES.html "dist/$name/"
+          cp data/Maps/Arctic_Circle_16_Ice_Passages.map "dist/$name/Maps/"
+          cp data/Terrain/vera_ice.mix data/Terrain/vera_ice_tiles.ini "dist/$name/Terrain/"
+          if [ -f .github/release/languages.sh ]; then
+            bash .github/release/languages.sh "dist/$name"
+          fi
+          if [ -f .github/release/README.txt.in ]; then
+            sed -e "s/@VERSION@/${VERSION}/" -e "s/@BUILD@/${STAMP}/" -e "s/@COMMIT@/${SHA7}/" \
+              .github/release/README.txt.in > "dist/$name/README.txt"
+          else
+            printf 'VERA20K %s (%s %s)\n' "$VERSION" "$STAMP" "$SHA7" > "dist/$name/README.txt"
+          fi
+
+      - name: Linux AppImage
+        shell: bash
+        env:
+          NAME: ${{ steps.package.outputs.name }}
+          LAYOUT: ${{ inputs.package_layout }}
+        run: |
+          set -euo pipefail
+          script=.github/release/linux/appimage.sh
+          test -x "$script" || chmod +x "$script"
+          # Classic layout uses the same script when AnyLinux bits are absent;
+          # appimage.sh (migration pack) is AnyLinux-aware. For classic-only
+          # trees without the new script behaviour, the script still produces
+          # a runnable AppImage.
+          bash "$script" "dist/$NAME" "dist/$NAME.AppImage"
+          test -x "dist/$NAME.AppImage"
+
+      - name: Test the Linux AppImage
+        if: inputs.run_tests
+        timeout-minutes: 10
+        shell: bash
+        env:
+          NAME: ${{ steps.package.outputs.name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -f .github/release/linux/appimage-test.sh ]; then
+            chmod +x .github/release/linux/appimage-test.sh
+            bash .github/release/linux/appimage-test.sh \
+              "dist/$NAME.AppImage" \
+              "dist/pgo-optimized/vera20k" \
+              "$VERSION"
+          else
+            # Minimal fallback if the helper is not in the tree yet.
+            image="$(realpath "dist/$NAME.AppImage")"
+            test -x "$image"
+            work="$(mktemp -d)"
+            (cd "$work" && APPIMAGE_EXTRACT_AND_RUN=1 "$image" --appimage-extract >/dev/null 2>&1) \
+              || (cd "$work" && "$image" --appimage-extract >/dev/null)
+            test -d "$work/squashfs-root"
+            data="${XDG_DATA_HOME:-$HOME/.local/share}/VERA20k"
+            rm -rf "$data"
+            status=0
+            (cd / && APPIMAGE_EXTRACT_AND_RUN=1 "$image" -h >/dev/null 2>&1) || status=$?
+            test "$status" -eq 1
+            grep -q 'VERA20k .* starting' "$data/logs/ra2.log"
+            echo "Linux AppImage smoke test: OK"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.upload_name_prefix != '' && format('{0}-{1}', inputs.upload_name_prefix, matrix.target) || matrix.target }}
+          path: dist/*.AppImage
+          if-no-files-found: error
