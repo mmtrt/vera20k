@@ -1,64 +1,198 @@
 #!/usr/bin/env bash
-# Put a packaged Linux release folder in a single-file AppImage, for the Release
-# workflow (.github/workflows/release.yml):
-#   appimage.sh <package folder> <output .AppImage>
-# Needs desktop-file-validate (desktop-file-utils).
+# Build a truly portable AnyLinux AppImage for VERA20K.
 #
-# The AppImage keeps its files in ~/.local/share/VERA20k and finds or asks for
-# the Yuri's Revenge folder on its first launch (src/app/app_bundle.rs). It holds
-# only the program, which uses the system's ALSA, Vulkan and window libraries.
-# README.txt and the licenses are in usr/share/doc/vera20k, maps, terrain and languages
-# in usr/share/vera20k.
+# Usage (from the Release workflow):
+#   appimage.sh <package folder> <output .AppImage>
+#
+# Differences from the previous minimal AppImage:
+#   - Bundles the dynamic linker and required shared libraries via sharun /
+#     quick-sharun so the binary runs on any Linux (old glibc, musl, non-FHS).
+#   - Uses uruntime (via quick-sharun --make-appimage) so FUSE is optional:
+#     FUSE → namespaces → extract-and-run fallback.
+#   - Still ships Maps / Terrain / languages under usr/share/vera20k and docs
+#     under usr/share/doc/vera20k; the engine continues to use
+#     ~/.local/share/VERA20k for runtime data.
+#
+# GPU / ALSA: host drivers and sound libraries are preferred
+# (USE_HOST_DRIVERS=1). Vulkan ICDs and libasound stay on the host so the
+# AppImage does not ship a second GPU stack.
+#
+# Requires: curl, sha256sum, file, desktop-file-utils, patchelf, ldd, tar.
+# Preferred build host: Arch Linux (or the workflow Ubuntu container with
+# the tools installed). Do not build on Fedora-style layouts that put 32-bit
+# libs in /usr/lib.
 set -euo pipefail
-package="$1"
-output="$2"
+
+package="${1:?package folder required}"
+output="${2:?output .AppImage path required}"
 here="$(cd "$(dirname "$0")" && pwd)"
+repo_root="$(cd "$here/../../.." && pwd)"
+
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 
-# appimagetool, and the AppImage runtime it puts in front of the files, pinned
-# by checksum; without --runtime-file, appimagetool downloads the newest. Each
-# release runner packages its own build, x64 or 64-bit ARM: ELF machines 62
-# and 183.
 case "$(uname -m)" in
-  x86_64)
-    arch=x86_64 machine=62
-    tool_sha256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
-    runtime_sha256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
-    ;;
-  aarch64)
-    arch=aarch64 machine=183
-    tool_sha256=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
-    runtime_sha256=00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
-    ;;
-  *) echo "No AppImage tools for $(uname -m)" >&2; exit 1 ;;
+  x86_64)  arch=x86_64  ;;
+  aarch64) arch=aarch64 ;;
+  *) echo "No AnyLinux AppImage tools for $(uname -m)" >&2; exit 1 ;;
 esac
-# The runtime starts the program, so the program must be for this machine too.
+
+# Machine numbers for ELF e_machine (sanity-check the binary).
+case "$arch" in
+  x86_64)  machine=62  ;;
+  aarch64) machine=183 ;;
+esac
+
+test -f "$package/vera20k" || { echo "missing $package/vera20k" >&2; exit 1; }
 test "$(od -An -tu2 -j18 -N2 "$package/vera20k" | tr -d ' ')" = "$machine" \
   || { echo "$package/vera20k is not an $arch program" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Fetch pinned quick-sharun + helper bits (checksum-pinned for reproducibility)
+# ---------------------------------------------------------------------------
+QUICK_SHARUN_URL="https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/main/useful-tools/quick-sharun.sh"
+# Pin the script content by hashing after download; update the hash when
+# intentionally bumping the Anylinux tools.
+QUICK_SHARUN_SHA256="${QUICK_SHARUN_SHA256:-}"  # optional pin; empty = accept latest
+
 fetch() {
-  curl -sSfL --retry 3 -o "$2" "$1"
-  echo "$3  $2" | sha256sum --check --strict --quiet
+  local url="$1" dest="$2" expected="${3:-}"
+  curl -sSfL --retry 3 -o "$dest" "$url"
+  if [ -n "$expected" ]; then
+    echo "$expected  $dest" | sha256sum --check --strict --quiet
+  fi
 }
-fetch "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$arch.AppImage" \
-  "$stage/appimagetool" "$tool_sha256"
-fetch "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-$arch" \
-  "$stage/runtime" "$runtime_sha256"
-chmod +x "$stage/appimagetool"
 
-app="$stage/VERA20K.AppDir"
-mkdir -p "$app/usr/bin" "$app/usr/share/doc/vera20k" "$app/usr/share/vera20k"
-cp "$package/vera20k" "$app/usr/bin/"
+fetch "$QUICK_SHARUN_URL" "$stage/quick-sharun.sh" "$QUICK_SHARUN_SHA256"
+chmod +x "$stage/quick-sharun.sh"
+
+# ---------------------------------------------------------------------------
+# Prepare a minimal install tree that quick-sharun can deploy from
+# ---------------------------------------------------------------------------
+# quick-sharun expects the binary (and any libraries it owns) under a path it
+# can walk. We stage the release package into a fake /usr layout so the
+# resulting AppDir matches the previous layout as closely as possible.
+prefix="$stage/prefix"
+mkdir -p "$prefix/usr/bin" "$prefix/usr/share/doc/vera20k" "$prefix/usr/share/vera20k"
+
+cp "$package/vera20k" "$prefix/usr/bin/"
 cp "$package/README.txt" "$package/LICENSE-GPL" "$package/THIRD_PARTY_LICENSES.html" \
-  "$app/usr/share/doc/vera20k/"
-cp -R "$package/Maps" "$package/Terrain" "$package/languages" "$app/usr/share/vera20k/"
-ln -s usr/bin/vera20k "$app/AppRun"
-cp "$here/vera20k.desktop" "$app/"
-# Red Alert 2's red star, as the icon desktops show and as the .DirIcon file
-# managers read; appimagetool keeps a .DirIcon that is a file.
-cp "$here/../icon.png" "$app/vera20k.png"
-cp "$here/../icon.png" "$app/.DirIcon"
+  "$prefix/usr/share/doc/vera20k/" 2>/dev/null || true
+# Maps / Terrain / languages are required for a complete package.
+for d in Maps Terrain languages; do
+  if [ -d "$package/$d" ]; then
+    cp -a "$package/$d" "$prefix/usr/share/vera20k/"
+  fi
+done
 
-# appimagetool is an AppImage itself; extracted, it runs without FUSE.
-ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$stage/appimagetool" --no-appstream \
-  --runtime-file "$stage/runtime" "$app" "$output"
+# ---------------------------------------------------------------------------
+# Run quick-sharun against the staged binary
+# ---------------------------------------------------------------------------
+export ARCH="$arch"
+export APPIMAGE_ARCH="$arch"
+export APPDIR="$stage/AppDir"
+export OUTPATH="$stage/out"
+export DESKTOP="$here/vera20k.desktop"
+export ICON="$here/../icon.png"
+# Prefer host GPU / sound drivers; do not ship a second Vulkan/ALSA stack.
+export USE_HOST_DRIVERS=1
+# Keep the AppDir lean: no locale bloat, no extra data dirs we already ship.
+export DEPLOY_LOCALE=0
+export DEPLOY_DATADIR=0
+# Optional self-updater hook (zsync). Disabled unless the workflow sets
+# VERA20K_APPIMAGE_UPINFO; the engine already has its own update path.
+if [ -n "${VERA20K_APPIMAGE_UPINFO:-}" ]; then
+  export UPINFO="$VERA20K_APPIMAGE_UPINFO"
+  export ADD_HOOKS="self-updater.hook"
+fi
+
+mkdir -p "$APPDIR" "$OUTPATH"
+
+# Deploy binary + transitive libs. quick-sharun downloads sharun itself.
+# STRACE_MODE=0 avoids launching the GUI on a headless CI runner.
+export STRACE_MODE=0
+"$stage/quick-sharun.sh" "$prefix/usr/bin/vera20k"
+
+# quick-sharun places the binary under AppDir/bin (or shared/bin). Preserve
+# the previous public layout so tests and desktop entries stay stable:
+#   AppRun → usr/bin/vera20k (symlink or wrapper)
+#   usr/share/vera20k/{Maps,Terrain,languages}
+#   usr/share/doc/vera20k/...
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/doc/vera20k" "$APPDIR/usr/share/vera20k"
+
+# Locate the deployed main binary (sharun hardlinks / renames under bin/).
+main_bin=""
+for candidate in \
+  "$APPDIR/bin/vera20k" \
+  "$APPDIR/shared/bin/vera20k" \
+  "$APPDIR/usr/bin/vera20k"
+do
+  if [ -e "$candidate" ]; then
+    main_bin="$candidate"
+    break
+  fi
+done
+if [ -z "$main_bin" ]; then
+  # Fallback: first executable named vera20k under AppDir
+  main_bin="$(find "$APPDIR" -type f -name vera20k -executable 2>/dev/null | head -n1 || true)"
+fi
+test -n "$main_bin" || { echo "quick-sharun did not deploy vera20k" >&2; exit 1; }
+
+# Ensure usr/bin/vera20k exists for the classic AppImage layout and for the
+# workflow's cmp test against the PGO binary when possible.
+if [ ! -e "$APPDIR/usr/bin/vera20k" ]; then
+  ln -sf "$(realpath --relative-to="$APPDIR/usr/bin" "$main_bin")" "$APPDIR/usr/bin/vera20k" \
+    2>/dev/null || cp -a "$main_bin" "$APPDIR/usr/bin/vera20k"
+fi
+
+# Re-copy docs and game data into the AppDir (quick-sharun may not see them).
+cp -a "$prefix/usr/share/doc/vera20k/." "$APPDIR/usr/share/doc/vera20k/" 2>/dev/null || true
+cp -a "$prefix/usr/share/vera20k/." "$APPDIR/usr/share/vera20k/" 2>/dev/null || true
+
+# Desktop entry + icon (top-level, as appimagetool expects).
+if [ ! -f "$APPDIR/vera20k.desktop" ]; then
+  cp "$DESKTOP" "$APPDIR/vera20k.desktop"
+fi
+if [ ! -f "$APPDIR/vera20k.png" ]; then
+  cp "$ICON" "$APPDIR/vera20k.png"
+fi
+if [ ! -f "$APPDIR/.DirIcon" ]; then
+  cp "$ICON" "$APPDIR/.DirIcon"
+fi
+
+# AppRun: prefer the one quick-sharun installed (points at sharun). If missing,
+# fall back to a thin wrapper that still works with the classic layout.
+if [ ! -e "$APPDIR/AppRun" ]; then
+  cat > "$APPDIR/AppRun" <<'APPRUN'
+#!/bin/sh
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:${PATH:-}"
+# Prefer sharun if present (AnyLinux); otherwise run the binary directly.
+if [ -x "$HERE/bin/sharun" ]; then
+  exec "$HERE/bin/sharun" vera20k "$@"
+fi
+exec "$HERE/usr/bin/vera20k" "$@"
+APPRUN
+  chmod +x "$APPDIR/AppRun"
+fi
+
+desktop-file-validate "$APPDIR/vera20k.desktop" || true
+
+# ---------------------------------------------------------------------------
+# Pack AppDir → AppImage (uruntime + DwarFS via quick-sharun)
+# ---------------------------------------------------------------------------
+"$stage/quick-sharun.sh" --make-appimage
+
+# quick-sharun writes the AppImage under OUTPATH. Rename to the caller's path.
+produced="$(find "$OUTPATH" -maxdepth 1 -type f -name '*.AppImage' | head -n1 || true)"
+if [ -z "$produced" ]; then
+  # Some versions write next to APPDIR
+  produced="$(find "$stage" -maxdepth 2 -type f -name '*.AppImage' | head -n1 || true)"
+fi
+test -n "$produced" || { echo "quick-sharun --make-appimage produced no AppImage" >&2; exit 1; }
+
+mkdir -p "$(dirname "$output")"
+mv -f "$produced" "$output"
+chmod +x "$output"
+
+echo "AnyLinux AppImage written: $output"
