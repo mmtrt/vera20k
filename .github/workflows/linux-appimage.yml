@@ -1,10 +1,11 @@
-# Selectable Linux AppImage build (dev / CI convenience).
+# Selectable Linux AnyLinux AppImage build.
 #
-# Does not replace the full Release workflow (signing, promotion, Windows/macOS).
-# Use this when you only need Linux packages, want to skip retail PGO, or
-# want to toggle tests without running the multi-hour Release path.
+# Builds inside ghcr.io/pkgforge-dev/archlinux so quick-sharun deploys a
+# current glibc (required). Ubuntu 22.04 builds bundle an older libc and then
+# fail on Arch/newer hosts with:
+#   version `GLIBC_ABI_DT_RELR' not found (required by /usr/lib/libffi.so.8)
 #
-# Actions → Linux AppImage → Run workflow → pick options.
+# Does not replace the full Release workflow (Windows/macOS/signing/promote).
 name: Linux AppImage
 
 run-name: >-
@@ -36,15 +37,8 @@ on:
         description: 'Smoke-test the AppImage after packaging'
         type: boolean
         default: true
-      package_layout:
-        description: 'How game data is laid out inside the AppImage'
-        type: choice
-        options:
-          - anylinux   # sharun + uruntime (works on any Linux / musl)
-          - classic    # minimal AppImage (host glibc/ALSA/Vulkan)
-        default: anylinux
       upload_name_prefix:
-        description: 'Optional artifact name prefix (empty = vera20k)'
+        description: 'Optional artifact name prefix (empty = target name only)'
         type: string
         required: false
         default: ''
@@ -79,7 +73,6 @@ jobs:
           echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
-          # Build the strategy matrix JSON from the arch choice.
           case "${{ inputs.arch }}" in
             x64)
               matrix='[{"os":"ubuntu-24.04","target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","program":"vera20k"}]'
@@ -108,62 +101,56 @@ jobs:
             echo "| profile | \`${{ inputs.profile }}\` |"
             echo "| PGO | \`${{ inputs.use_pgo }}\` |"
             echo "| tests | \`${{ inputs.run_tests }}\` |"
-            echo "| layout | \`${{ inputs.package_layout }}\` |"
+            echo "| container | \`ghcr.io/pkgforge-dev/archlinux:latest\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
     name: appimage (${{ matrix.target }})
     needs: prepare
     runs-on: ${{ matrix.os }}
-    container:
-      image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
-      env:
-        AGENT_TOOLSDIRECTORY: /opt/container-toolcache
+    # Anylinux requires Arch (or this image). Do not use Ubuntu/Debian here.
+    container: ghcr.io/pkgforge-dev/archlinux:latest
     timeout-minutes: ${{ inputs.use_pgo && 240 || 90 }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
-      - name: Container packages
-        # ubuntu:22.04 container defaults to dash; pipefail needs bash.
-        shell: bash
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          set -euo pipefail
-          apt-get -o Acquire::Retries=3 update
-          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            git ca-certificates curl build-essential \
-            libasound2-dev pkg-config file desktop-file-utils \
-            patchelf binutils python3 imagemagick
-          if [ "${{ matrix.target }}" = linux-arm64 ]; then
-            apt-get -o Acquire::Retries=3 install -y --no-install-recommends lld
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-          targets: ${{ matrix.rust_target }}
+      - name: Preparing Anylinux container
+        uses: pkgforge-dev/anylinux-setup-action@0964f2258d6c93d1391359978dde081fd8b3c6af # v2
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: '3.12'
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Base toolchain for Rust + ALSA (engine audio) + packaging helpers.
+          # Install normal packages first; debloated pkgs (if used later) last.
+          pacman -Syu --noconfirm --needed \
+            base-devel git curl ca-certificates \
+            rustup clang lld \
+            alsa-lib alsa-plugins \
+            pkgconf file desktop-file-utils \
+            patchelf binutils python imagemagick \
+            which strace
+          rustup default stable
+          rustup target add "${{ matrix.rust_target }}"
+          rustc --version
+          cargo --version
 
       - name: Third-party notices
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          if command -v cargo-about >/dev/null 2>&1 || cargo about --version >/dev/null 2>&1; then
+          if cargo about --version >/dev/null 2>&1; then
             cargo about generate --locked --fail -c .github/release/about.toml \
               -o dist/THIRD_PARTY_LICENSES.html .github/release/about.hbs || \
-              echo '<html><body>THIRD_PARTY_LICENSES (generate offline if cargo-about missing)</body></html>' \
+              printf '%s\n' '<html><body>THIRD_PARTY_LICENSES</body></html>' \
                 > dist/THIRD_PARTY_LICENSES.html
           else
-            echo '<html><body>THIRD_PARTY_LICENSES (cargo-about not installed in this job)</body></html>' \
+            printf '%s\n' '<html><body>THIRD_PARTY_LICENSES</body></html>' \
               > dist/THIRD_PARTY_LICENSES.html
           fi
 
@@ -171,7 +158,7 @@ jobs:
         if: inputs.use_pgo
         env:
           RETAIL_GAME_DATA_URL: ${{ secrets.RETAIL_GAME_DATA_URL }}
-        run: python3 -m tools.ci_retail_data
+        run: python -m tools.ci_retail_data
 
       - name: Build binary
         if: ${{ !inputs.use_pgo }}
@@ -184,7 +171,6 @@ jobs:
           mkdir -p dist/pgo-optimized
           cargo build --locked --profile "$PROFILE" -p vera20k --no-default-features --bin vera20k \
             --target "$RUST_TARGET"
-          # Normalize path: target/<triple>/<profile>/vera20k or target/<profile>/vera20k
           src="target/${RUST_TARGET}/${PROFILE}/vera20k"
           if [ ! -f "$src" ]; then
             src="target/${PROFILE}/vera20k"
@@ -194,7 +180,7 @@ jobs:
 
       - name: PGO train and rebuild
         if: inputs.use_pgo
-        run: python3 .github/release/pgo.py ${{ matrix.rust_target }}
+        run: python .github/release/pgo.py ${{ matrix.rust_target }}
 
       - name: Package folder
         id: package
@@ -222,19 +208,19 @@ jobs:
             printf 'VERA20K %s (%s %s)\n' "$VERSION" "$STAMP" "$SHA7" > "dist/$name/README.txt"
           fi
 
-      - name: Linux AppImage
+      - name: Linux AnyLinux AppImage
         shell: bash
         env:
           NAME: ${{ steps.package.outputs.name }}
-          LAYOUT: ${{ inputs.package_layout }}
         run: |
           set -euo pipefail
           script=.github/release/linux/appimage.sh
-          test -x "$script" || chmod +x "$script"
-          # Classic layout uses the same script when AnyLinux bits are absent;
-          # appimage.sh (migration pack) is AnyLinux-aware. For classic-only
-          # trees without the new script behaviour, the script still produces
-          # a runnable AppImage.
+          test -f "$script"
+          chmod +x "$script"
+          # Prefer system quick-sharun from anylinux-setup-action when present.
+          if command -v quick-sharun >/dev/null 2>&1; then
+            export QUICK_SHARUN="$(command -v quick-sharun)"
+          fi
           bash "$script" "dist/$NAME" "dist/$NAME.AppImage"
           test -x "dist/$NAME.AppImage"
 
@@ -254,7 +240,6 @@ jobs:
               "dist/pgo-optimized/vera20k" \
               "$VERSION"
           else
-            # Minimal fallback if the helper is not in the tree yet.
             image="$(realpath "dist/$NAME.AppImage")"
             test -x "$image"
             work="$(mktemp -d)"
