@@ -18,9 +18,12 @@
 # AppImage does not ship a second GPU stack.
 #
 # Requires: curl, sha256sum, file, desktop-file-utils, patchelf, ldd, tar.
-# Preferred build host: Arch Linux (or the workflow Ubuntu container with
-# the tools installed). Do not build on Fedora-style layouts that put 32-bit
-# libs in /usr/lib.
+#
+# Build host: Arch Linux only (or ghcr.io/pkgforge-dev/archlinux:latest).
+# Deploying on Ubuntu/Debian bundles an older glibc; on Arch and other new
+# hosts that then mixes host libs (e.g. libffi) with the old libc and fails:
+#   version `GLIBC_ABI_DT_RELR' not found (required by /usr/lib/libffi.so.8)
+# Do not build on Fedora-style layouts that put 32-bit libs in /usr/lib.
 set -euo pipefail
 
 package="${1:?package folder required}"
@@ -50,21 +53,26 @@ test "$(od -An -tu2 -j18 -N2 "$package/vera20k" | tr -d ' ')" = "$machine" \
 # ---------------------------------------------------------------------------
 # Fetch pinned quick-sharun + helper bits (checksum-pinned for reproducibility)
 # ---------------------------------------------------------------------------
-QUICK_SHARUN_URL="https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/main/useful-tools/quick-sharun.sh"
-# Pin the script content by hashing after download; update the hash when
-# intentionally bumping the Anylinux tools.
-QUICK_SHARUN_SHA256="${QUICK_SHARUN_SHA256:-}"  # optional pin; empty = accept latest
-
-fetch() {
-  local url="$1" dest="$2" expected="${3:-}"
-  curl -sSfL --retry 3 -o "$dest" "$url"
-  if [ -n "$expected" ]; then
-    echo "$expected  $dest" | sha256sum --check --strict --quiet
-  fi
-}
-
-fetch "$QUICK_SHARUN_URL" "$stage/quick-sharun.sh" "$QUICK_SHARUN_SHA256"
-chmod +x "$stage/quick-sharun.sh"
+# Prefer quick-sharun from PATH (anylinux-setup-action installs it), else fetch.
+quick_sharun=""
+if [ -n "${QUICK_SHARUN:-}" ] && [ -x "$QUICK_SHARUN" ]; then
+  quick_sharun="$QUICK_SHARUN"
+elif command -v quick-sharun >/dev/null 2>&1; then
+  quick_sharun="$(command -v quick-sharun)"
+else
+  QUICK_SHARUN_URL="https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/main/useful-tools/quick-sharun.sh"
+  QUICK_SHARUN_SHA256="${QUICK_SHARUN_SHA256:-}"
+  fetch() {
+    local url="$1" dest="$2" expected="${3:-}"
+    curl -sSfL --retry 3 -o "$dest" "$url"
+    if [ -n "$expected" ]; then
+      echo "$expected  $dest" | sha256sum --check --strict --quiet
+    fi
+  }
+  fetch "$QUICK_SHARUN_URL" "$stage/quick-sharun.sh" "$QUICK_SHARUN_SHA256"
+  chmod +x "$stage/quick-sharun.sh"
+  quick_sharun="$stage/quick-sharun.sh"
+fi
 
 # ---------------------------------------------------------------------------
 # Prepare a minimal install tree that quick-sharun can deploy from
@@ -135,7 +143,7 @@ mkdir -p "$APPDIR" "$OUTPATH"
 # Deploy binary + transitive libs. quick-sharun downloads sharun itself.
 # STRACE_MODE=0 avoids launching the GUI on a headless CI runner.
 export STRACE_MODE=0
-"$stage/quick-sharun.sh" "$prefix/usr/bin/vera20k"
+"$quick_sharun" "$prefix/usr/bin/vera20k"
 
 # quick-sharun places the binary under AppDir/bin (or shared/bin). Preserve
 # the previous public layout so tests and desktop entries stay stable:
@@ -210,7 +218,7 @@ desktop-file-validate "$APPDIR/vera20k.desktop" || true
 # ---------------------------------------------------------------------------
 # Pack AppDir → AppImage (uruntime + DwarFS via quick-sharun)
 # ---------------------------------------------------------------------------
-"$stage/quick-sharun.sh" --make-appimage
+"$quick_sharun" --make-appimage
 
 # quick-sharun writes the AppImage under OUTPATH. Rename to the caller's path.
 produced="$(find "$OUTPATH" -maxdepth 1 -type f -name '*.AppImage' | head -n1 || true)"
