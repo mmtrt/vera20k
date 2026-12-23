@@ -88,12 +88,41 @@ export APPIMAGE_ARCH="$arch"
 export APPDIR="$stage/AppDir"
 export OUTPATH="$stage/out"
 export DESKTOP="$here/vera20k.desktop"
-export ICON="$here/../icon.png"
+# Full-size icon for the desktop entry image; .DirIcon must stay small (see below).
+full_icon="$here/../icon.png"
+diricon="$here/vera20k-diricon.png"
+# uruntime packs .DirIcon + .desktop into a fixed 128 KiB SquashFS sidecar.
+# The upstream 512x512 icon.png is ~350 KiB and exceeds that slot. Prefer the
+# shipped 256x256 DirIcon; otherwise shrink at build time.
+if [ ! -f "$diricon" ]; then
+  diricon="$stage/diricon.png"
+  if command -v convert >/dev/null 2>&1; then
+    convert "$full_icon" -resize 256x256 "$diricon"
+  elif command -v magick >/dev/null 2>&1; then
+    magick "$full_icon" -resize 256x256 "$diricon"
+  elif python3 -c 'from PIL import Image' 2>/dev/null; then
+    python3 - "$full_icon" "$diricon" <<'PY'
+from PIL import Image
+import sys
+Image.open(sys.argv[1]).convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS).save(
+    sys.argv[2], optimize=True, compress_level=9
+)
+PY
+  else
+    echo "warning: no convert/PIL; copying full icon as DirIcon (may exceed 128 KiB sidecar)" >&2
+    cp "$full_icon" "$diricon"
+  fi
+fi
+# Tell quick-sharun to use the small icon for top-level metadata.
+export ICON="$diricon"
 # Prefer host GPU / sound drivers; do not ship a second Vulkan/ALSA stack.
 export USE_HOST_DRIVERS=1
 # Keep the AppDir lean: no locale bloat, no extra data dirs we already ship.
 export DEPLOY_LOCALE=0
 export DEPLOY_DATADIR=0
+# Avoid glibc localedef looking for UTF-8 charmaps in minimal CI containers.
+export LC_ALL=C
+export LANG=C
 # Optional self-updater hook (zsync). Disabled unless the workflow sets
 # VERA20K_APPIMAGE_UPINFO; the engine already has its own update path.
 if [ -n "${VERA20K_APPIMAGE_UPINFO:-}" ]; then
@@ -144,15 +173,20 @@ fi
 cp -a "$prefix/usr/share/doc/vera20k/." "$APPDIR/usr/share/doc/vera20k/" 2>/dev/null || true
 cp -a "$prefix/usr/share/vera20k/." "$APPDIR/usr/share/vera20k/" 2>/dev/null || true
 
-# Desktop entry + icon (top-level, as appimagetool expects).
-if [ ! -f "$APPDIR/vera20k.desktop" ]; then
-  cp "$DESKTOP" "$APPDIR/vera20k.desktop"
+# Desktop entry + icons (top-level, as appimagetool / uruntime expect).
+# Always overwrite .DirIcon with the small image — quick-sharun may have
+# copied the full icon first, which blows the 128 KiB metadata sidecar.
+cp "$DESKTOP" "$APPDIR/vera20k.desktop"
+if [ -f "$full_icon" ]; then
+  cp "$full_icon" "$APPDIR/vera20k.png"
+else
+  cp "$diricon" "$APPDIR/vera20k.png"
 fi
-if [ ! -f "$APPDIR/vera20k.png" ]; then
-  cp "$ICON" "$APPDIR/vera20k.png"
-fi
-if [ ! -f "$APPDIR/.DirIcon" ]; then
-  cp "$ICON" "$APPDIR/.DirIcon"
+cp "$diricon" "$APPDIR/.DirIcon"
+diricon_bytes="$(wc -c < "$APPDIR/.DirIcon" | tr -d ' ')"
+if [ "$diricon_bytes" -gt 100000 ]; then
+  echo "error: .DirIcon is ${diricon_bytes} bytes; uruntime sidecar limit is 131072 (keep under ~100 KiB)" >&2
+  exit 1
 fi
 
 # AppRun: prefer the one quick-sharun installed (points at sharun). If missing,
