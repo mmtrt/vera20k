@@ -30,8 +30,10 @@ prefix="$stage/prefix"
 mkdir -p "$prefix/usr/bin" "$prefix/usr/share/doc/vera20k" "$prefix/usr/share/vera20k"
 cp "$package/vera20k" "$prefix/usr/bin/"
 cp "$package/README.txt" "$package/LICENSE-GPL" "$package/THIRD_PARTY_LICENSES.html" \
-  "$prefix/usr/share/doc/vera20k/"
-cp -R "$package/BundledMods" "$package/Maps" "$package/Terrain" "$package/languages" "$prefix/usr/share/vera20k/"
+  "$prefix/usr/share/doc/vera20k/" 2>/dev/null || true
+for d in BundledMods Maps Terrain languages; do
+  [ -d "$package/$d" ] && cp -a "$package/$d" "$prefix/usr/share/vera20k/"
+done
 
 # uruntime metadata slot is 128 KiB — shrink icon for .DirIcon
 diricon="$stage/diricon.png"
