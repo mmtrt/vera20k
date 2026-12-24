@@ -95,6 +95,7 @@ export ICON="$diricon"
 export USE_HOST_DRIVERS=1
 export DEPLOY_LOCALE=0
 export DEPLOY_DATADIR=0
+export DEPLOY_PULSE=1
 export STRACE_MODE=0
 export LC_ALL=C
 export LANG=C
